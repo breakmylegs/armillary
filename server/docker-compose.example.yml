@@ -1,0 +1,22 @@
+# Armillary server: example Compose file. Put it behind a reverse proxy that signs people in and passes
+# Remote-User, Remote-Name and Remote-Groups (members of "admins" can bring and edit games), and let /api/agent
+# through without the proxy's sign-in: devices use their own tokens there.
+services:
+  armillary:
+    build: .
+    container_name: armillary
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7018:8080"
+    environment:
+      HG_LIBRARY: /library
+      HG_CACHE: /cache
+      HG_DATA: /data
+      HG_KEEP_HOURS: "24"
+      ARMILLARY_OWNER: admin
+      # ARMILLARY_LLM_URL: http://llm.example.internal:4000/v1/chat/completions
+    volumes:
+      - /srv/games/library:/library
+      - /srv/games/cache:/cache
+      - ./data:/data          # secrets/igdb.cred, secrets/rawg.key (optional), state
+    mem_limit: 512m

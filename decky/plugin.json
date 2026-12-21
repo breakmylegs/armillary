@@ -1,0 +1,11 @@
+{
+  "name": "Home Games",
+  "author": "Home Ops",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["library", "games"],
+    "description": "Armillary: install games from your Armillary server and keep them in the Steam library.",
+    "image": ""
+  }
+}
