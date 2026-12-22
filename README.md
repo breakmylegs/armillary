@@ -18,6 +18,9 @@ unpacked on request, and installed to your devices over the network, much as a s
 - **Store pages:** details, pictures and screenshots from IGDB, and ratings and reviews: critic and player scores from
   IGDB, the Steam players' verdict with excerpts and links, and the Metacritic score through RAWG (with a link back to
   RAWG, as its terms ask). Metacritic itself is never scraped.
+- **Get games:** look a game up, and Armillary searches your indexers through Prowlarr, scores the releases by plain
+  rules (name match, no patches, DLC alone or console builds, trusted groups and seeders up), sends a clear winner to
+  qBittorrent or SABnzbd, and copies the finished download into your games folder. Anything less clear waits for an admin.
 - **Steam artwork:** capsule, wide capsule, hero, logo and icon on Steam shortcuts (SteamGridDB when a key is set).
 
 ## Running the server

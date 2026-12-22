@@ -15,8 +15,14 @@ services:
       HG_KEEP_HOURS: "24"
       ARMILLARY_OWNER: admin
       # ARMILLARY_LLM_URL: http://llm.example.internal:4000/v1/chat/completions
+      # Get games (optional): Prowlarr, and qBittorrent and/or SABnzbd, with a "games" category in each
+      # ARMILLARY_PROWLARR_URL: http://prowlarr:9696
+      # ARMILLARY_QBT_URL: http://qbittorrent:8080
+      # ARMILLARY_SAB_URL: http://sabnzbd:8080
     volumes:
       - /srv/games/library:/library
       - /srv/games/cache:/cache
-      - ./data:/data          # secrets/igdb.cred, secrets/rawg.key (optional), state
+      - ./data:/data          # secrets/igdb.cred, rawg.key, prowlarr.key, sabnzbd.key, automation.key (optional), state
+      # - /srv/downloads/complete:/downloads:ro   # the downloaders' finished folder (get games)
+      # - /srv/games/raw:/games                   # where get games copies finished downloads
     mem_limit: 512m

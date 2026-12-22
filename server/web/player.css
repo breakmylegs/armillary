@@ -1,0 +1,10 @@
+/* Armillary retro player page (2.6) */
+html, body { margin: 0; height: 100%; background: #0b0f17; color: #e6edf3; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+.pbar { display: flex; align-items: center; gap: 16px; padding: 8px 14px; background: #161b26; min-height: 44px; box-sizing: border-box; }
+.pbar a { color: #8fd1f7; min-height: 44px; display: inline-flex; align-items: center; }
+.pbar span { font-weight: 600; }
+#game { width: 100%; height: calc(100% - 44px); }
+#pnote { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: #1f2937; padding: 10px 16px; border-radius: 6px;
+  opacity: 0; transition: opacity .3s; margin: 0; }
+#pnote.show { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { #pnote { transition: none; } }

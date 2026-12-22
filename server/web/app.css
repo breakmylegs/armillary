@@ -415,3 +415,40 @@ dialog::backdrop { background: #000c; }
 .pick-name { font-weight: 600; }
 .pick-meta { font-size: 0.85em; opacity: 0.8; }
 @media (max-width: 700px) { .pick-bar { top: 0; } }
+
+/* Get games (2.4) */
+.get-search label { font-weight: 600; display: block; margin-bottom: 6px; }
+.get-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.get-row input { flex: 1 1 260px; min-height: 44px; }
+.get-cands, .get-items { list-style: none; margin: 12px 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.get-cand, .get-item { display: flex; gap: 12px; align-items: flex-start; background: var(--panel-2); border-radius: 4px; padding: 10px; }
+.get-cand { align-items: center; }
+.get-cand-text, .get-item-text { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+.get-state { font-weight: 600; color: var(--accent); }
+.get-state.st-done { color: #a3d977; }
+.get-state.st-failed { color: #ff9b85; }
+.get-state.st-choose, .get-state.st-requested { color: #ffd479; }
+.get-tools { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.get-rel-box { overflow-x: auto; }
+.get-rel { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: .92rem; }
+.get-rel th, .get-rel td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #ffffff1a; vertical-align: top; }
+.get-rel td:first-child { word-break: break-word; }
+
+/* Catalogue (2.5) */
+.cat-grid { list-style: none; margin: 12px 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; }
+.cat-card { display: flex; gap: 12px; align-items: flex-start; background: var(--panel-2); border-radius: 4px; padding: 10px; }
+.cat-card[hidden] { display: none; }
+.cat-add { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.cat-add select, .cat-add input { min-height: 44px; }
+#cat-q { min-height: 44px; width: 100%; max-width: 420px; margin: 8px 0; }
+.small { font-size: .85rem; }
+
+/* 10-persona pass (21 Dec): touch sizes on phones, the heading's focus box, readable filter boxes, quiet hours banner */
+@media (pointer: coarse) {
+  .crumbs a, .job-name a, h2 a, h3 a, main p a, .empty a { display: inline-flex; align-items: center; min-height: 28px; }
+  input[type=checkbox], input[type=radio] { width: 24px; height: 24px; }
+}
+h1[tabindex="-1"]:focus, h1[tabindex="-1"]:focus-visible { outline: none; }
+#cat-q, .get-row input { font-size: 1rem; color: var(--text); }
+#cat-q::placeholder, .get-row input::placeholder { color: var(--muted); opacity: 1; }
+.quiet-banner { background: #3b2f12; color: #ffe2a6; padding: 10px 16px; font-size: .95rem; text-align: center; }

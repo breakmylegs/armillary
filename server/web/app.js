@@ -47,6 +47,7 @@
     cloud: 'M7 18h10a4 4 0 0 0 .6-7.96A6 6 0 0 0 6.2 9.1 4.5 4.5 0 0 0 7 18z',
     upload: 'M12 20V8M7 13l5-5 5 5M4 4h16',
     tick: 'M5 12.5l4.5 4.5L19 7.5',
+    get: 'M12 5v14M5 12h14',
   };
   function icon(name) {
     const svg = document.createElementNS(SVG_NS, 'svg');
@@ -1097,6 +1098,16 @@
       bringArea.append(follow);
       fillUploadFollow(follow);
     }
+    // 2.7: hide it from the Library's device lists (for you only), or show it again
+    const hideBtn = h('button', { type: 'button', class: 'btn btn-small', text: g.hidden ? 'Show in the Library again' : 'Hide from the Library',
+      'aria-label': `${g.hidden ? 'Show' : 'Hide'} ${g.name} ${g.hidden ? 'in' : 'from'} the Library` });
+    hideBtn.addEventListener('click', async () => {
+      if (await act(hideBtn, () => post('/ui/api/hide', { name: g.name, hidden: !g.hidden }))) {
+        g.hidden = !g.hidden; S.store = null;
+        hideBtn.textContent = g.hidden ? 'Show in the Library again' : 'Hide from the Library';
+      }
+    });
+    box.append(h('p', { class: 'muted small' }, g.hidden ? 'Hidden from your Library lists. ' : 'Not a game you want to see here? ', hideBtn));
     return h('article', { class: 'game' },
       h('div', { class: 'game-banner' }, heroEl(g.hero_url)),
       h('div', { class: 'wrap' },
@@ -1146,20 +1157,23 @@
       ...(st.games || []).map((e) => ({ e, kind: 'server' })),
       ...(st.device_only || []).map((e) => ({ e, kind: 'device' })),
     ].sort((a, b) => a.e.name.localeCompare(b.e.name));
+    // 2.7: things hidden from device lists (installers such as Vortex, or anything a person hides) show only under Hidden
+    const seen = (x) => !(x.kind === 'device' && x.e.hidden);
     const FILTERS = [
-      ['all', 'All', () => true],
+      ['all', 'All', seen],
       ['server', 'On the server', (x) => x.kind === 'server'],
-      ['device', 'On devices only', (x) => x.kind === 'device'],
-      ['installed', 'Installed', (x) => (x.kind === 'server' ? installedForMe(x.e) : isMine(x.e.device_id))],
+      ['device', 'On devices only', (x) => x.kind === 'device' && seen(x)],
+      ['installed', 'Installed', (x) => seen(x) && (x.kind === 'server' ? installedForMe(x.e) : isMine(x.e.device_id))],
     ];
-    if (isAdmin()) FILTERS.push(['bring', 'Can be brought to the server', (x) => x.kind === 'device' && x.e.state === 'available']);
+    if (isAdmin()) FILTERS.push(['bring', 'Can be brought to the server', (x) => x.kind === 'device' && seen(x) && x.e.state === 'available']);
+    if (items.some((x) => !seen(x))) FILTERS.push(['hidden', 'Hidden', (x) => !seen(x)]);
     let current = FILTERS.some((f) => f[0] === r.params.get('show')) ? r.params.get('show') : 'all';
     const grid = h('ul', { class: 'lib-grid' });
     // 2.2: admins can tick several device games and bring them all to the server in one go.
     let selecting = false;
     const picked = new Set();
     const pickId = (e) => e.device_id + '|' + e.key;
-    const bringable = () => items.filter((x) => x.kind === 'device' && x.e.state === 'available');
+    const bringable = () => items.filter((x) => x.kind === 'device' && !x.e.hidden && x.e.state === 'available');
     const pickList = h('ul', { class: 'pick-list', hidden: true, 'aria-label': 'Games that can be brought to the server' });
     const pickInfo = h('p', { class: 'pick-info', 'aria-live': 'polite' });
     const goBtn = h('button', { type: 'button', class: 'btn btn-bring', onclick: () => bringMany() });
@@ -1245,7 +1259,8 @@
         return;
       }
       const f = FILTERS.find((x) => x[0] === current);
-      buttons.forEach((b, k) => b.setAttribute('aria-pressed', String(FILTERS[k][0] === current)));
+      // counts follow the items (21 Dec: the button said 16 while 14 were already on their way to the server)
+      buttons.forEach((b, k) => { b.setAttribute('aria-pressed', String(FILTERS[k][0] === current)); b.textContent = `${FILTERS[k][1]} (${items.filter(FILTERS[k][2]).length})`; });
       const shown = items.filter(f[2]);
       count.textContent = `${f[1]}: ${plural(shown.length, 'game')}`;
       grid.replaceChildren(...shown.map((x) => libCard(x.e, x.kind)));
@@ -1647,6 +1662,227 @@
         devs.length ? devs.map(invDevice) : emptyEl('No devices yet. Pair one on the Devices page.')));
   }
 
+  /* ================= Get games (2.4, replaces Questarr) ================= */
+  // Anyone signed in can look a game up and ask for it; an admin's add searches at once. Admins approve requests,
+  // see the releases found with their scores, choose one, try again or remove.
+  const GET_RUNNING = new Set(['searching', 'grabbed', 'downloading', 'importing']);
+  async function pageGet() {
+    setTitle('Get games');
+    const admin = isAdmin();
+    const results = h('div', { class: 'get-results', 'aria-live': 'polite' });
+    const list = h('div', { class: 'get-list' });
+    const input = h('input', { type: 'search', id: 'get-q', autocomplete: 'off', placeholder: 'Game name', 'aria-describedby': 'get-help' });
+    const form = h('form', { class: 'get-search', role: 'search' },
+      h('label', { for: 'get-q', text: 'Find a game to get' }), h('div', { class: 'get-row' }, input,
+        h('button', { type: 'submit', class: 'btn btn-primary', text: 'Look up' })),
+      h('p', { id: 'get-help', class: 'muted', text: admin
+        ? 'Pick the right game from the list. Armillary then searches the indexers, takes the best release when it is a clear choice, and copies the finished download into the games folder.'
+        : 'Pick the right game from the list and ask for it. An admin approves it, then Armillary fetches it.' }));
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const q = input.value.trim();
+      if (!q) return;
+      results.replaceChildren(h('p', { class: 'muted', text: 'Looking it up...' }));
+      try {
+        const d = await api('/ui/api/get/lookup?q=' + encodeURIComponent(q));
+        const rs = d.results || [];
+        results.replaceChildren(rs.length ? h('ul', { class: 'get-cands' }, rs.map((r) => {
+          const b = h('button', { type: 'button', class: 'btn btn-small btn-install', text: admin ? 'Get it' : 'Ask for it',
+            'aria-label': `${admin ? 'Get' : 'Ask for'} ${r.name}${r.year ? ' (' + r.year + ')' : ''}` });
+          b.addEventListener('click', async () => {
+            if (await act(b, () => post('/ui/api/get/add', { name: r.name, year: r.year, igdb_id: r.igdb_id, cover_url: r.cover_url }))) {
+              results.replaceChildren(); input.value = ''; await fill();
+            }
+          });
+          return h('li', { class: 'get-cand' }, coverEl({ name: r.name, cover_url: r.cover_url }, 'cover-sm', true),
+            h('div', { class: 'get-cand-text' }, h('span', { class: 'row-title', text: r.name + (r.year ? ` (${r.year})` : '') }),
+              h('span', { class: 'muted', text: (r.platforms || []).join(', ') + (r.pc ? '' : ' (no PC version listed)') })), b);
+        })) : emptyEl('Nothing by that name in the game database. Try fewer words.'));
+      } catch (err) { results.replaceChildren(emptyEl(err.message)); }
+    });
+
+    function releasesBox(w, box) {
+      const rel = w.releases || [];
+      if (!rel.length) return box.replaceChildren(emptyEl('No releases found yet.'));
+      const rows = rel.map((r) => {
+        const cells = [h('td', {}, h('span', { class: 'row-title', text: r.title }), h('br'), h('span', { class: 'muted', text: `${r.indexer || ''} · ${r.protocol === 'usenet' ? 'Usenet' : (r.seeders ?? 0) + ' seeders'} · ${fmtBytes(r.size)}` })),
+          h('td', { text: r.score === null ? 'No' : String(r.score) }), h('td', { class: 'muted', text: r.why || '' })];
+        const td = h('td');
+        if (r.score !== null) {
+          const b = h('button', { type: 'button', class: 'btn btn-small', text: 'Take this one', 'aria-label': `Take ${r.title}` });
+          b.addEventListener('click', async () => { if (await act(b, () => post('/ui/api/get/grab', { id: w.id, guid: r.guid }))) fill(); });
+          td.append(b);
+        }
+        cells.push(td);
+        return h('tr', {}, cells);
+      });
+      box.replaceChildren(h('table', { class: 'get-rel' }, h('caption', { class: 'visually-hidden', text: `Releases found for ${w.name}` }),
+        h('thead', {}, h('tr', {}, h('th', { scope: 'col', text: 'Release' }), h('th', { scope: 'col', text: 'Score' }),
+          h('th', { scope: 'col', text: 'Why' }), h('th', { scope: 'col', text: 'Action' }))), h('tbody', {}, rows)));
+    }
+
+    function itemRow(w) {
+      const tools = h('div', { class: 'get-tools' });
+      const btn = (text, path, label, cls) => {
+        const b = h('button', { type: 'button', class: 'btn btn-small ' + (cls || ''), text, 'aria-label': `${label} ${w.name}` });
+        b.addEventListener('click', async () => { if (await act(b, () => post(path, { id: w.id }))) fill(); });
+        return b;
+      };
+      const relBox = h('div', { class: 'get-rel-box' });
+      if (admin) {
+        if (w.status === 'requested') tools.append(btn('Approve', '/ui/api/get/approve', 'Approve'));
+        if (!GET_RUNNING.has(w.status) && w.status !== 'done') tools.append(btn('Search now', '/ui/api/get/search', 'Search now for'));
+        if (['failed', 'none'].includes(w.status)) tools.append(btn('Try again', '/ui/api/get/retry', 'Try again for'));
+        const show = h('button', { type: 'button', class: 'btn btn-small', 'aria-expanded': 'false', text: 'Releases', 'aria-label': `Releases found for ${w.name}` });
+        show.addEventListener('click', async () => {
+          const open = show.getAttribute('aria-expanded') === 'true';
+          show.setAttribute('aria-expanded', String(!open));
+          if (open) return relBox.replaceChildren();
+          try { releasesBox(await api('/ui/api/get/item/' + w.id), relBox); } catch (err) { relBox.replaceChildren(emptyEl(err.message)); }
+        });
+        tools.append(show);
+        const rm = h('button', { type: 'button', class: 'btn btn-small btn-danger', text: 'Remove', 'aria-label': `Remove ${w.name} from the list` });
+        rm.addEventListener('click', async () => {
+          if (await confirmBox({ text: `Take ${w.name} off the list?`, detail: 'A download already started keeps going in the downloader.' })
+              && await act(rm, () => post('/ui/api/get/remove', { id: w.id }))) fill();
+        });
+        tools.append(rm);
+      }
+      const prog = ['downloading', 'grabbed'].includes(w.status)
+        ? h('progress', { max: '100', value: String(Math.round((w.progress || 0) * 100)), 'aria-label': `${w.name} download progress` }) : null;
+      return h('li', { class: 'get-item' }, coverEl({ name: w.name, cover_url: w.cover_url }, 'cover-sm', true),
+        h('div', { class: 'get-item-text' },
+          h('span', { class: 'row-title', text: w.name + (w.year ? ` (${w.year})` : '') }),
+          h('span', { class: 'get-state st-' + w.status, text: w.status_text }),
+          w.note ? h('span', { class: 'muted', text: w.note }) : null,
+          w.chosen ? h('span', { class: 'muted', text: 'Release: ' + w.chosen }) : null,
+          prog, tools, relBox));
+    }
+
+    async function fill() {
+      try {
+        const d = await api('/ui/api/get/list');
+        const items = d.items || [];
+        const off = !d.enabled || !d.enabled.search;
+        list.replaceChildren();          // replaceChildren(null) would print "null" (persona pass, 21 Dec)
+        add(list, [off ? h('p', { class: 'muted', text: 'Searching is not set up on this server yet, so games are only listed.' }) : null,
+          items.length ? h('ul', { class: 'get-items' }, items.map(itemRow)) : emptyEl('Nothing asked for yet. Look a game up above.')]);
+      } catch (err) { list.replaceChildren(emptyEl(err.message)); }
+    }
+    await fill();
+    const t = setInterval(() => { if (!document.hidden && !$('.get-rel-box table')) fill(); }, 15000);
+    S.cleanup.push(() => clearInterval(t));
+    return h('div', { class: 'wrap' }, pageHead('Get games', h('a', { class: 'btn btn-small', href: '#/catalogue', text: 'Catalogue: the games folder' })), form, results,
+      h('section', { class: 'shelf', 'aria-labelledby': 'h-wanted' }, h('h2', { id: 'h-wanted', text: 'Asked for' }), list));
+  }
+
+  /* ================= Catalogue (2.5, replaces Gameyfin) ================= */
+  // The games folder: what get games brings in and what Gameyfin showed. Download any folder as a ZIP; an admin can
+  // add a ready-to-run folder to the library (it then installs to devices like any other game).
+  const KIND_WORDS = { installer: 'Installer: download it and run its setup on a PC', ready: 'Ready to run', archive: 'Archive: download it and unpack it on a PC', other: 'Files' };
+  async function pageCatalogue() {
+    setTitle('Catalogue');
+    const admin = isAdmin();
+    const grid = h('ul', { class: 'cat-grid' });
+    const filter = h('input', { type: 'search', id: 'cat-q', autocomplete: 'off', placeholder: 'Filter by name' });
+    let items = [];
+
+    function addForm(it, box) {
+      const sel = h('select', { id: 'cat-exe-' + it.folder.replace(/\W/g, '') },
+        (it.exes || []).map((e) => h('option', { value: e, text: e })));
+      const nm = h('input', { type: 'text', value: it.name, maxlength: '100', id: 'cat-name-' + it.folder.replace(/\W/g, '') });
+      const go = h('button', { type: 'button', class: 'btn btn-small btn-install', text: 'Add to the library' });
+      go.addEventListener('click', async () => {
+        if (await act(go, () => post('/ui/api/catalogue/add', { folder: it.folder, exe: sel.value, name: nm.value }))) { box.replaceChildren(); fill(); }
+      });
+      box.replaceChildren(h('div', { class: 'cat-add' },
+        h('label', { class: 'field' }, 'Name in the library', nm),
+        h('label', { class: 'field' }, 'Start file', sel), go));
+    }
+
+    function card(it) {
+      const box = h('div');
+      const tools = h('div', { class: 'get-tools' },
+        h('a', { class: 'btn btn-small', href: '/ui/catalogue/zip/' + encodeURIComponent(it.folder), download: '',
+          'aria-label': `Download ${it.name} as a ZIP (${fmtBytes(it.bytes)})`, text: 'Download ZIP' }));
+      if (it.in_library) tools.append(h('a', { class: 'btn btn-small', href: gameHref(it.in_library), text: 'In the library' }));
+      else if (admin && it.kind === 'ready' && it.pack_state !== 'packing') {
+        const b = h('button', { type: 'button', class: 'btn btn-small', 'aria-expanded': 'false', text: 'Add to the library…', 'aria-label': `Add ${it.name} to the library` });
+        b.addEventListener('click', () => {
+          const open = b.getAttribute('aria-expanded') === 'true';
+          b.setAttribute('aria-expanded', String(!open));
+          if (open) box.replaceChildren(); else addForm(it, box);
+        });
+        tools.append(b);
+      }
+      const r = it.rating || {};
+      const score = [r.critics, r.users].filter((x) => typeof x === 'number');
+      return h('li', { class: 'cat-card', 'data-name': (it.name + ' ' + it.folder).toLowerCase() },
+        coverEl({ name: it.name, cover_url: it.cover_url }, 'cover-sm', true),
+        h('div', { class: 'get-item-text' },
+          h('span', { class: 'row-title', text: it.name + (it.year ? ` (${it.year})` : '') }),
+          h('span', { class: 'muted', text: `${fmtBytes(it.bytes)} · ${KIND_WORDS[it.kind] || 'Files'}` + (score.length ? ` · rated ${Math.round(score.reduce((a, b) => a + b, 0) / score.length)}` : '') }),
+          it.genres && it.genres.length ? h('span', { class: 'muted', text: it.genres.join(', ') }) : null,
+          it.folder !== it.name ? h('span', { class: 'muted small', text: 'Folder: ' + it.folder }) : null,
+          it.pack_state === 'packing' ? h('progress', { max: '100', value: String(Math.round((it.pack_progress || 0) * 100)), 'aria-label': `Adding ${it.name} to the library` }) : null,
+          it.pack_state && it.pack_state !== 'done' ? h('span', { class: it.pack_state === 'failed' ? 'get-state st-failed' : 'muted', text: it.pack_note }) : null,
+          tools, box));
+    }
+    function apply() {
+      const q = filter.value.trim().toLowerCase();
+      for (const li of $$('.cat-card', grid)) li.hidden = !!q && !li.getAttribute('data-name').includes(q);
+    }
+    async function fill() {
+      try {
+        const d = await api('/ui/api/catalogue');
+        items = d.items || [];
+        grid.replaceChildren(...items.map(card));
+        if (!items.length) grid.replaceChildren(h('li', {}, emptyEl('The games folder is empty, or it has not been looked through yet.')));
+        apply();
+      } catch (err) { grid.replaceChildren(h('li', {}, emptyEl(err.message))); }
+    }
+    filter.addEventListener('input', apply);
+    await fill();
+    const t = setInterval(() => { if (!document.hidden && items.some((i) => i.pack_state === 'packing') && !$('.cat-add')) fill(); }, 10000);
+    S.cleanup.push(() => clearInterval(t));
+    const rescan = admin ? h('button', { type: 'button', class: 'btn btn-small', text: 'Look through the folder again' }) : null;
+    const retroLink = h('a', { class: 'btn btn-small', href: '#/retro', text: 'Retro: console games' });
+    if (rescan) rescan.addEventListener('click', () => act(rescan, () => post('/ui/api/catalogue/rescan')));
+    return h('div', { class: 'wrap' }, pageHead('Catalogue', retroLink, rescan),
+      h('p', { class: 'muted', text: 'Everything in the games folder, including what Get games brings in. Installers are downloaded and set up on a PC; ready-to-run games can be added to the library and installed to devices.' }),
+      h('label', { for: 'cat-q', class: 'visually-hidden', text: 'Filter the catalogue by name' }), filter, grid);
+  }
+
+  /* ================= Retro (2.6, replaces RomM) ================= */
+  // Console games from the ROM folders, played in the browser on their own page (/play/...), saves kept on the server.
+  async function pageRetro() {
+    setTitle('Retro');
+    const d = await api('/ui/api/retro');
+    const systems = (d.systems || []).filter((s) => s.games.length || s.playable);
+    const total = systems.reduce((n, s) => n + s.games.length, 0);
+    const playHref = (s, g) => `/play/${encodeURIComponent(s.id)}/${g.file.split('/').map(encodeURIComponent).join('/')}`;
+    const shelves = systems.filter((s) => s.games.length).map((s) => h('section', { class: 'shelf', 'aria-labelledby': 'h-r-' + s.id },
+      h('h2', { id: 'h-r-' + s.id, text: `${s.name} (${s.games.length})` }),
+      s.playable ? null : h('p', { class: 'muted', text: 'No browser emulator for this system: download the game and play it on a device.' }),
+      h('ul', { class: 'cat-grid' }, s.games.map((g) => h('li', { class: 'cat-card' },
+        coverEl({ name: g.name, cover_url: g.cover_url }, 'cover-sm', true),
+        h('div', { class: 'get-item-text' },
+          h('span', { class: 'row-title', text: g.name + (g.year ? ` (${g.year})` : '') }),
+          h('span', { class: 'muted', text: fmtBytes(g.bytes) + (g.has_state ? ' · you have a save' : '') }),
+          h('div', { class: 'get-tools' },
+            s.playable && d.player ? h('a', { class: 'btn btn-small btn-install', href: playHref(s, g), 'aria-label': `Play ${g.name}`, text: g.has_state ? 'Carry on' : 'Play' }) : null,
+            h('a', { class: 'btn btn-small', href: `/ui/retro/rom/${encodeURIComponent(s.id)}/${g.file.split('/').map(encodeURIComponent).join('/')}`, download: '',
+              'aria-label': `Download ${g.name}`, text: 'Download' }))))))));
+    const playable = systems.filter((s) => s.playable).map((s) => s.name).join(', ');
+    return h('div', { class: 'wrap' }, pageHead('Retro'),
+      h('p', { class: 'muted', text: total
+        ? 'Console games from the ROM folders on the NAS. Play opens the game in this browser; saves are kept on the server for you, so you can carry on from any device.'
+        : 'No console games yet. Put ROMs in the games folder under roms/<system> (for example roms/snes) and they appear here within six hours.' }),
+      d.player ? null : h('p', { class: 'muted', text: 'The in-browser player is not installed on this server, so games can only be downloaded.' }),
+      shelves.length ? shelves : null,
+      h('p', { class: 'muted small', text: 'Plays in the browser: ' + playable + '.' }));
+  }
+
   /* ================= Live updates ================= */
   // Records job changes, announces finished or failed jobs, keeps the speed samples.
   function applyJobs(jobs, online, announce) {
@@ -1707,7 +1943,7 @@
   /* ================= Router ================= */
   const ROUTES = {
     '': pageStore, game: pageGame, 'device-game': pageDeviceGame, library: pageLibrary, downloads: pageDownloads,
-    devices: pageDevices, admin: pageAdmin, search: pageSearch, genre: pageGenre,
+    devices: pageDevices, admin: pageAdmin, search: pageSearch, genre: pageGenre, get: pageGet, catalogue: pageCatalogue, retro: pageRetro,
   };
   const NAV_FOR = { '': 'store', game: 'store', 'device-game': 'store', search: 'store', genre: 'store' };
   function parseRoute() {
@@ -1816,6 +2052,10 @@
       return;
     }
     $('#user-name').textContent = S.me.name || S.me.user || '';
+    if (S.me.quiet) {   // Guest Mode quiet hours: say why installs and downloads are waiting
+      $('#main').before(h('p', { class: 'quiet-banner', role: 'status',
+        text: 'Quiet hours: the game library rests overnight to keep the NAS quiet. Installs, uploads and downloads carry on by themselves in the morning.' }));
+    }
     $$('[data-admin-only]').forEach((el) => { el.hidden = !isAdmin(); });
     window.addEventListener('hashchange', render);
     await render();

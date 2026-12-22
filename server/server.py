@@ -8,8 +8,12 @@ plus per-file GET with Range). The web page (behind Authelia) lists games, unpac
 installs to devices that are online, and offers downloads (the archive as it is, or a ZIP of the unpacked copy).
 Standard library only. Logs counts and names, never tokens.
 """
-import hashlib, html, json, os, re, secrets, shutil, sqlite3, subprocess, sys, tarfile, threading, time, urllib.parse, zipfile
+import gzip, hashlib, html, json, os, re, secrets, shutil, sqlite3, subprocess, sys, tarfile, threading, time, urllib.parse, zipfile
 import store   # Armillary 2.0: roles, game details, reviews, device-to-device installs, the store API (store.py)
+import getgames   # Armillary 2.4: wanted list, Prowlarr search, grab, watch and import (getgames.py)
+import catalogue  # Armillary 2.5: the games folder as a shelf, ZIP downloads, add to the library (catalogue.py)
+import quiet      # Armillary 2.5.2: Guest Mode quiet hours, the library rests (quiet.py)
+import retro      # Armillary 2.6: console games in the browser with EmulatorJS, saves on the server (retro.py)
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'web')
 CSP = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'self'"
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,7 +25,7 @@ PORT = int(os.environ.get('HG_PORT', '8080'))
 KEEP = int(os.environ.get('HG_KEEP_HOURS', '24')) * 3600
 ONLINE = 90                 # seconds since the last check-in that still counts as online
 PAIR_TTL = 1800             # a pairing code is valid for 30 minutes
-VERSION = '2.3.0'
+VERSION = '2.7.0'
 # The Armillary logo (apps/brand/icons/armillary.svg) as a data URI for the favicon of the server-drawn page.
 FAVICON = '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22%3E%3Cdefs%3E%3ClinearGradient id=%22g%22 x1=%220%22 y1=%220%22 x2=%221%22 y2=%221%22%3E%3Cstop offset=%220%22 stop-color=%22%234f46e5%22/%3E%3Cstop offset=%221%22 stop-color=%22%2306b6d4%22/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width=%2264%22 height=%2264%22 rx=%2215%22 fill=%22url(%23g)%22/%3E%3Cg fill=%22none%22 stroke=%22%23fff%22 stroke-width=%223.2%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%2217%22/%3E%3Cellipse cx=%2232%22 cy=%2232%22 rx=%2217%22 ry=%226.5%22/%3E%3Cellipse cx=%2232%22 cy=%2232%22 rx=%226.5%22 ry=%2217%22 transform=%22rotate(35 32 32)%22/%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%223.2%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cpath d=%22M32 49v6M24 55h16%22/%3E%3C/g%3E%3C/svg%3E">'
 ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$')
@@ -88,7 +92,7 @@ def read_once(path, size=4 << 20):
     """Yields a big file's blocks, dropping each from the page cache after it is read."""
     with open(path, 'rb') as f:
         fd, off = f.fileno(), 0
-        for b in iter(lambda: f.read(size), b''):
+        for b in iter(lambda: quiet.hold() or f.read(size), b''):   # 22 Dec: a running check or compress pauses in the quiet hours
             yield b
             drop_cache(fd, off, len(b)); off += len(b)
 
@@ -167,6 +171,8 @@ def prepare(gid):
     if not g:
         return {'state': 'unknown'}
     st = cache_state(gid)
+    if quiet.on() and st['state'] != 'ready':
+        return dict(st, quiet=True, message=quiet.MESSAGE)     # nothing is unpacked in the quiet hours
     if st['state'] in ('ready', 'preparing'):
         if st['state'] == 'ready':
             touch(gid)
@@ -195,6 +201,7 @@ def _unpack(g):
         z.stdout.close()
         with open(arc, 'rb') as f:
             while True:
+                quiet.hold()                 # an unpack that was running when the quiet hours began pauses here
                 b = f.read(4 << 20)
                 if not b:
                     break
@@ -218,6 +225,8 @@ def _unpack(g):
 def sweep():
     """Every 10 minutes: delete unpacked copies unused for 24 hours, and partial unpacks left from a restart."""
     while True:
+        if quiet.on():                 # the quiet hours: no deletions on the NAS either
+            time.sleep(600); continue
         try:
             now = time.time()
             for d in os.listdir(CACHE):
@@ -426,6 +435,7 @@ def _ingest(jid):
 
 
 def _ingest_one(jid):
+    quiet.wait_while(lambda: x('UPDATE jobs SET message=?, updated=? WHERE id=?', quiet.MESSAGE, time.time(), jid))
     j = job(jid); tarp = upload_path(jid); gid = j['game_id']; p = j['p']
     tmp = os.path.join(LIB, '.%s.tar.zst.tmp' % gid)
     def st(msg, prog=None):
@@ -845,9 +855,13 @@ class H(BaseHTTPRequestHandler):
 
     def send(self, code, body, ctype='application/json', extra=None):
         b = body if isinstance(body, bytes) else (json.dumps(body) if ctype == 'application/json' else body).encode()
+        extra = dict(extra or {})
+        # 2.5.4 (persona pass, 21 Dec: the first page took 40 s on a slow phone line): text answers are gzipped
+        if len(b) > 1400 and 'gzip' in (self.headers.get('Accept-Encoding') or '') and                 (ctype in ('application/json', 'text/javascript', 'text/css', 'text/html')):
+            b = gzip.compress(b, 6); extra['Content-Encoding'] = 'gzip'; extra['Vary'] = 'Accept-Encoding'
         self.send_response(code); self.send_header('Content-Type', ctype + ('; charset=utf-8' if ctype.startswith('text') else ''))
-        self.send_header('Content-Length', str(len(b))); self.send_header('Cache-Control', 'no-store')
-        for k, v in (extra or {}).items():
+        self.send_header('Content-Length', str(len(b))); self.send_header('Cache-Control', extra.pop('Cache-Control', 'no-store'))
+        for k, v in extra.items():
             self.send_header(k, v)
         self.end_headers()
         if self.command != 'HEAD':
@@ -913,6 +927,29 @@ class H(BaseHTTPRequestHandler):
                 z.write(os.path.join(root, f['path']), f['path'])
         touch(gid)
 
+    def send_dir_zip(self, root, name):
+        """2.5: a catalogue folder as a ZIP, streamed (stored, no compression, nothing kept on the server)"""
+        safe = re.sub(r'[^A-Za-z0-9 ._()-]', '_', name)[:120] or 'game'
+        self.send_response(200); self.send_header('Content-Type', 'application/zip')
+        self.send_header('Content-Disposition', 'attachment; filename="%s.zip"' % safe); self.send_header('Connection', 'close')
+        self.end_headers()
+        self.close_connection = True
+
+        class W:
+            def __init__(s, w): s.w, s.n = w, 0
+            def write(s, b): s.w.write(b); s.n += len(b); return len(b)
+            def tell(s): return s.n
+            def flush(s): s.w.flush()
+        try:
+            with zipfile.ZipFile(W(self.wfile), 'w', zipfile.ZIP_STORED, allowZip64=True) as z:
+                for r, dirs, fs in os.walk(root):
+                    dirs.sort()
+                    for fn in sorted(fs):
+                        full = os.path.join(r, fn)
+                        z.write(full, os.path.join(safe, os.path.relpath(full, root)))
+        except (BrokenPipeError, ConnectionResetError):
+            log('catalogue zip: the browser stopped the download')
+
     # --- routing ---
     def do_HEAD(self):
         self.do_GET()
@@ -923,20 +960,55 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {'ok': True, 'version': VERSION, 'games': len(games())})
         if p.startswith('/api/agent/'):
             return self.agent_get(p, qs)
+        if p.startswith('/api/auto/'):
+            return self.send(*getgames.auto(self, 'GET', p))
         if p == '/' and os.path.isfile(os.path.join(WEB, 'index.html')):
             return self.send(200, open(os.path.join(WEB, 'index.html'), 'rb').read(), 'text/html', {'Content-Security-Policy': CSP})
         if p in ('/', '/classic'):   # the 1.x page, kept as a fallback
             return self.send(200, page(pair_code=(qs.get('pair') or [''])[0]), 'text/html')
-        m = re.match(r'^/ui/web/(app\.js|app\.css)$', p)
+        m = re.match(r'^/ui/web/(app\.js|app\.css|player\.js|player\.css)$', p)
         if m and os.path.isfile(os.path.join(WEB, m.group(1))):
             return self.send(200, open(os.path.join(WEB, m.group(1)), 'rb').read(),
-                             'text/javascript' if m.group(1).endswith('.js') else 'text/css', {'Content-Security-Policy': CSP})
+                             'text/javascript' if m.group(1).endswith('.js') else 'text/css', {'Content-Security-Policy': CSP, 'Cache-Control': 'no-cache'})
+        # 2.6 retro: EmulatorJS's own files, the player page (its own content policy), ROMs and save states
+        m = re.match(r'^/ui/ejs/data/(.+)$', p)
+        if m:
+            ep = retro.ejs_path(urllib.parse.unquote(m.group(1)))
+            return self.send_file(ep, None, retro.ejs_type(ep)) if ep else self.send(404, {'error': 'no such file'})
+        m = re.match(r'^/(play|ui/retro/rom|ui/api/retro/state)/([^/]+)/(.+)$', p)
+        if m:
+            me = store.identity(self)
+            if not me:
+                return self.send(401, {'error': 'sign in through Authelia first'})
+            kind, system, file = m.group(1), urllib.parse.unquote(m.group(2)), urllib.parse.unquote(m.group(3))
+            if kind == 'play':
+                pg = retro.play_page(system, file)
+                return self.send(200, pg, 'text/html', {'Content-Security-Policy': retro.PLAY_CSP}) if pg else self.send(404, {'error': 'that game cannot be played here'})
+            if kind == 'ui/retro/rom':
+                if quiet.on():
+                    return self.send(503, quiet.page(), 'text/html', {'Retry-After': '3600'})
+                rp = retro.rom_path(system, file)
+                return self.send_file(rp, None) if rp else self.send(404, {'error': 'no such game'})
+            sf = retro.state_file(me, system, file)
+            return self.send_file(sf, None) if os.path.isfile(sf) else self.send(404, {'error': 'no save yet'})
         if p.startswith('/ui/api/'):
             me = store.identity(self)
             if not me:
                 return self.send(401, {'error': 'sign in through Authelia first'})
-            code, body = store.api_get(self, me, p, qs)
+            code, body = (getgames.api_get(me, p, qs) if p.startswith('/ui/api/get/') else
+                          retro.api_get(me, p, qs) if p == '/ui/api/retro' else
+                          catalogue.api_get(me, p, qs) if p.startswith('/ui/api/catalogue') else store.api_get(self, me, p, qs))
             return self.send(code, body)
+        if quiet.on() and (p.startswith('/ui/download/') or p.startswith('/ui/catalogue/zip/')):
+            return self.send(503, quiet.page(), 'text/html', {'Retry-After': '3600'})
+        m = re.match(r'^/ui/catalogue/zip/([^/]+)$', p)
+        if m:
+            if not store.identity(self):
+                return self.send(401, {'error': 'sign in through Authelia first'})
+            root = catalogue.zip_root(urllib.parse.unquote(m.group(1)))
+            if not root:
+                return self.send(404, {'error': 'that folder is no longer in the games folder'})
+            return self.send_dir_zip(root, os.path.basename(root))
         m = re.match(r'^/ui/media/([^/]+)/([^/]+)$', p)
         if m:
             mp = store.media_path(urllib.parse.unquote(m.group(1)), m.group(2))
@@ -969,6 +1041,12 @@ class H(BaseHTTPRequestHandler):
         p = urllib.parse.urlparse(self.path).path
         if p.startswith('/api/agent/'):
             return self.agent_post(p)
+        if p.startswith('/api/auto/'):
+            try:
+                f = self.body()
+            except ValueError:
+                return self.send(400, {'error': 'that request was not valid JSON'})
+            return self.send(*getgames.auto(self, 'POST', p, f))
         # Web page actions: only from this site (browsers send Origin on POST; Authelia guards the site itself).
         host = self.headers.get('X-Forwarded-Host') or self.headers.get('Host') or ''
         origin = self.headers.get('Origin') or ''
@@ -992,7 +1070,8 @@ class H(BaseHTTPRequestHandler):
                 f = self.body()
             except ValueError:
                 return self.send(400, {'error': 'that request was not valid JSON'})
-            code, body = store.api_post(self, me, p, f)
+            code, body = (getgames.api_post(me, p, f) if p.startswith('/ui/api/get/') else
+                          catalogue.api_post(me, p, f) if p.startswith('/ui/api/catalogue') else store.api_post(self, me, p, f))
             return self.send(code, body)
         m = re.match(r'^/ui/game/([^/]+)/cover$', p)
         if m and game(m.group(1)):
@@ -1083,6 +1162,17 @@ class H(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         u = urllib.parse.urlparse(self.path); qs = urllib.parse.parse_qs(u.query)
+        m = re.match(r'^/ui/api/retro/state/([^/]+)/(.+)$', u.path)
+        if m:                         # 2.6: a save state from the retro player, for the signed-in person
+            me = store.identity(self)
+            if not me or self.headers.get('X-Requested-With') != 'hg':
+                self.close_connection = True
+                return self.send(401 if not me else 403, {'error': 'sign in through Authelia first' if not me else 'refused'})
+            n = int(self.headers.get('Content-Length') or 0)
+            if n <= 0 or n > 64 << 20:
+                self.close_connection = True
+                return self.send(413, {'error': 'save too big'})
+            return self.send(*retro.save_state(me, urllib.parse.unquote(m.group(1)), urllib.parse.unquote(m.group(2)), self.rfile.read(n)))
         m = re.match(r'^/api/agent/uploads/(\d+)$', u.path)
         d = self.agent_device() if m else None
         if not m or not d:
@@ -1329,6 +1419,10 @@ if __name__ == '__main__':
     os.makedirs(CACHE, exist_ok=True)
     init_db()
     store.init(sys.modules[__name__])
+    getgames.init(sys.modules[__name__], store)
+    catalogue.init(sys.modules[__name__], store)
+    quiet.init(sys.modules[__name__])
+    retro.init(sys.modules[__name__], store)
     os.makedirs(INCOMING, exist_ok=True)
     resume_ingests()
     threading.Thread(target=sweep, daemon=True).start()

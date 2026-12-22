@@ -24,6 +24,7 @@ MEDIA = None
 SECRETS = None
 LLM_URL = os.environ.get('ARMILLARY_LLM_URL', '')   # an OpenAI-compatible chat completions URL; empty turns the AI match picker off
 _meta_lock = threading.Lock()
+NAME_SOURCES = []    # other parts (the catalogue) add functions that return more game names to look up
 _token = {'v': None, 'exp': 0}
 
 
@@ -41,6 +42,7 @@ def init(server):
         CREATE TABLE IF NOT EXISTS reviews (game TEXT, user TEXT, name TEXT, recommend INTEGER, text TEXT, created REAL, updated REAL,
             PRIMARY KEY (game, user));
         CREATE TABLE IF NOT EXISTS ext_reviews (key TEXT PRIMARY KEY, igdb_id INTEGER, steam_appid INTEGER, data TEXT, fetched REAL, status TEXT);
+        CREATE TABLE IF NOT EXISTS hidden (user TEXT, name TEXT, hidden INTEGER, PRIMARY KEY (user, name));
         ''')
         for sql in ("ALTER TABLE devices ADD COLUMN owner TEXT DEFAULT ''", "ALTER TABLE pairing ADD COLUMN owner TEXT DEFAULT ''",
                     "ALTER TABLE jobs ADD COLUMN bytes_done INTEGER DEFAULT 0", "ALTER TABLE jobs ADD COLUMN bytes_total INTEGER DEFAULT 0",
@@ -333,12 +335,17 @@ def meta_worker():
     """Looks up details for every game name it has not seen (library and device lists), one every few seconds."""
     time.sleep(20)
     while True:
+        if S.quiet.on():               # pictures are saved on the NAS: wait for the morning
+            time.sleep(300); continue
         try:
             names = {}
             for g in S.games():
                 names[g.get('meta_key') or mkey(g.get('name', g['id']))] = g.get('name', g['id'])
             for i in S.q('SELECT name FROM inventory'):
                 names.setdefault(mkey(i['name']), i['name'])
+            for src in NAME_SOURCES:          # 2.5: the catalogue's folders
+                for n in src():
+                    names.setdefault(mkey(n), n)
             done = {r['key']: r for r in S.q('SELECT key, status, fetched FROM meta')}
             for k, n in names.items():
                 r = done.get(k)
@@ -546,6 +553,23 @@ def game_entry(g, inst):
             'installed_on': [i['device_id'] for i in inst if i['game_id'] == g['id']], 'kind': g.get('kind') or '', 'system': g.get('system') or '', 'system_name': SYSTEM_NAMES.get(g.get('system') or '', (g.get('system') or '').upper()), 'emulator': (g.get('emulator') or '').replace('.sh', '')}
 
 
+# 2.7: each person can hide things found on devices (by name, so on
+# every device at once); stray installers and redistributables are hidden until someone shows them.
+HIDE_RE = re.compile(r'(?i)(\.(exe|msi)$|^setup|installer|redist|vc_?redist|directx|dotnet|unins)')
+
+
+def hidden_of(me, name):
+    r = S.q('SELECT hidden FROM hidden WHERE user=? AND name=?', me['user'], norm(name))
+    return bool(r[0]['hidden']) if r else bool(HIDE_RE.search(name or ''))
+
+
+def set_hidden(me, name, hide):
+    if not name:
+        return 400, {'error': 'say which game'}
+    S.x('INSERT OR REPLACE INTO hidden (user, name, hidden) VALUES (?,?,?)', me['user'], norm(name), 1 if hide else 0)
+    return 200, {'ok': True, 'message': ('%s hidden. Find it again under the Hidden filter in the Library.' if hide else '%s shown in the Library again.') % name}
+
+
 def device_only(me):
     gs = S.games(); ids = {g['id'] for g in gs}; names = {norm(g.get('name')) for g in gs}
     devs = {d['id']: d for d in S.q('SELECT * FROM devices')}
@@ -569,7 +593,8 @@ def device_only(me):
         out.append({'device_id': d['id'], 'device_name': d['name'], 'device_online': S.online(d), 'key': i['key'], 'name': i['name'],
                     'cover_url': m['cover_url'], 'hero_url': m['hero_url'], 'summary': m['summary'], 'genres': m['genres'],
                     'size_bytes': i['bytes'] if (i['bytes'] or 0) >= 0 else -1, 'rating': m['rating'], 'state': state, 'release_year': m['release_year'],
-                    'kind': i.get('kind') or '', 'system': i.get('system') or '', 'system_name': SYSTEM_NAMES.get(i.get('system') or '', (i.get('system') or '').upper()), 'emulator': (i.get('emulator') or '').replace('.sh', '')})
+                    'kind': i.get('kind') or '', 'system': i.get('system') or '', 'system_name': SYSTEM_NAMES.get(i.get('system') or '', (i.get('system') or '').upper()), 'emulator': (i.get('emulator') or '').replace('.sh', ''),
+                    'hidden': hidden_of(me, i['name'])})
     return out
 
 
@@ -653,7 +678,7 @@ def device_game(me, device_id, key):
             'developer': m['developer'], 'folder': i['folder'] if me['role'] == 'admin' else '', 'exe': i['exe'], 'targets': targets,
             'source_online': S.online(d), 'can_admin': me['role'] == 'admin', 'on_server_as': on_server, 'state': state, 'kind': i.get('kind') or '', 'system': i.get('system') or '', 'system_name': SYSTEM_NAMES.get(i.get('system') or '', (i.get('system') or '').upper()), 'emulator': (i.get('emulator') or '').replace('.sh', ''),
             'proton': bool(i['proton']) if i['proton'] is not None else (i['exe'] or '').lower().endswith(('.exe', '.bat')),
-            'external_reviews': ext_reviews(i['name'])}
+            'external_reviews': ext_reviews(i['name']), 'hidden': hidden_of(me, i['name'])}
 
 
 STATE_TEXT = {'queued': 'waiting', 'sent': 'starting', 'running': 'in progress', 'processing': 'being checked on the server',
@@ -854,7 +879,7 @@ def bring_check(me, device_id, key):
 
 def api_get(h, me, path, qs):
     if path == '/ui/api/me':
-        return 200, {'user': me['user'], 'name': me['name'], 'role': me['role'], 'version': S.VERSION}
+        return 200, {'user': me['user'], 'name': me['name'], 'role': me['role'], 'version': S.VERSION, 'quiet': S.quiet.on()}
     if path == '/ui/api/store':
         return 200, store(me)
     m = re.match(r'^/ui/api/game/([^/]+)$', path)
@@ -900,6 +925,8 @@ def ok(msg):
 
 def api_post(h, me, path, f):
     admin = me['role'] == 'admin'
+    if path == '/ui/api/hide':
+        return set_hidden(me, str(f.get('name') or '')[:200], bool(f.get('hidden', True)))
     dev = lambda i: (S.q('SELECT * FROM devices WHERE id=?', i or '') or [None])[0]
     if path in ('/ui/api/install', '/ui/api/uninstall'):
         g, d = S.game(f.get('game')), dev(f.get('device'))
